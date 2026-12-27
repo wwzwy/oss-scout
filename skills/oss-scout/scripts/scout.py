@@ -143,6 +143,45 @@ def strip_banned_qualifiers(q):
     return out.strip()
 
 
+def broad_name_query(terms, max_terms=1):
+    """Build the fallback 'broad word' query: the head term, matched by name.
+
+    GitHub ANDs every term. A repo whose NAME contains the head word but whose
+    description does not contain the tail words is invisible to the full AND
+    query (measured: 'workbuddy account pool' misses ithtelab/workbuddy-manager
+    3842 stars, while 'workbuddy in:name' returns it at #3).
+
+    Only the head term is used on purpose: 'workbuddy account in:name' requires
+    'account' in the repo name too and still misses workbuddy-manager (tested).
+    """
+    head = (terms or "").split()[:max_terms]
+    if not head:
+        return ""
+    return " ".join(head) + " in:name"
+
+
+def looks_thin(items, terms, top=5, name_star_floor=100):
+    """True when the head of the result set has no strong name match.
+
+    A repo whose name carries the head word should be near the top (sorted by
+    stars). If none of the top-N results has the head word in its name, or the
+    name matches are all tiny (< name_star_floor stars), the full AND query is
+    hiding name-based hits. Measured: 'workbuddy account pool' returns 38 rows
+    whose best name match is 57 stars, while 'workbuddy in:name' returns
+    ithtelab/workbuddy-manager at 3842 stars.
+    """
+    if len(items) < 20:
+        return True
+    head = (terms or "").split()[:1]
+    if not head:
+        return False
+    h = head[0].lower()
+    named = [i for i in items[:top] if h in (i.get("name") or "").lower()]
+    if not named:
+        return True
+    return max((i.get("stars") or 0) for i in named) < name_star_floor
+
+
 # --------------------------------------------------------------------------
 # GitHub
 # --------------------------------------------------------------------------
@@ -370,24 +409,59 @@ def main():
     items = []
     ok_count = 0
     source_count = 0
-    for kind, fn, q in (("github", github_search, gh_q), ("npm", npm_search, terms)):
-        source_count += 1
+
+    def run_source(kind, fn, q, count=True, **kw):
+        """Read cache or call the source; returns (items, ok).
+
+        count=False for the optional broad-word bootstrap: a failed supplement
+        must not downgrade the primary status from ok to partial.
+        """
+        nonlocal ok_count, source_count
+        if count:
+            source_count += 1
         cp = cache_path(kind, q)
         cached = read_cache(cp)
         if cached is not None:
-            items.extend(cached)
-            ok_count += 1
-            continue
-        if kind == "github":
-            found, ok = fn(q, warnings, args.per_page)
-        else:
-            found, ok = fn(q, warnings, args.npm_size)
+            if count:
+                ok_count += 1
+            return cached, True
+        found, ok = fn(q, warnings, **kw)
         if ok:
-            ok_count += 1
+            if count:
+                ok_count += 1
             write_cache(cp, found)  # includes successful empty results; never caches failures
-        items.extend(found)
+        return found, ok
+
+    gh_items, gh_ok = run_source("github", github_search, gh_q, per_page=args.per_page)
+    items.extend(gh_items)
+
+    # L0 broad-word bootstrap: if the full AND query came back thin, re-run with
+    # the head terms matched by name. Same one call, same quota, no synonyms.
+    # This is what recovers repos like ithtelab/workbuddy-manager (3842 stars):
+    # the name carries the head word, the description does not carry the tail.
+    broad_q = None
+    if not args.raw_query and gh_ok and looks_thin(gh_items, terms):
+        broad_q = broad_name_query(terms)
+        if broad_q and broad_q != gh_q:
+            broad_items, _ = run_source("github", github_search, broad_q, count=False, per_page=args.per_page)
+            items.extend(broad_items)
+
+    npm_items, _ = run_source("npm", npm_search, terms, size=args.npm_size)
+    items.extend(npm_items)
 
     items = sort_candidates(dedupe(items))
+
+    # Per-source views: the flat list is GitHub-first, which buries npm's top
+    # hits (pi-route was lost this way). Keep `candidates` as before for
+    # compatibility and add a by_source 分区 with each source's own ranking.
+    by_source = {
+        "github": [i for i in items if i.get("source") == "github"],
+        "npm": [i for i in items if i.get("source") == "npm"],
+    }
+    # Name matches: candidates whose name contains the head query term, full
+    # list, never truncated (so a low-star exact-name hit is not invisible).
+    head = (terms or "").split()[:1]
+    name_matches = [i for i in items if head and head[0].lower() in (i.get("name") or "").lower()]
 
     status = "ok" if ok_count == source_count else ("partial" if ok_count else "failed")
     result = {
@@ -396,7 +470,10 @@ def main():
         "query": args.query,
         "query_terms": terms,
         "github_query": gh_q,
+        "broad_query": broad_q,
         "candidates": items,
+        "by_source": by_source,
+        "name_matches": name_matches,
         "warnings": warnings,
         "note": "Candidates only; decide use / adapt / build in PROJECT-RESEARCH.md.",
     }

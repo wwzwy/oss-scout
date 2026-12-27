@@ -41,6 +41,8 @@ python3 scripts/scout.py --type engineering --query "SVG animation easing"
 - 查询词用**项目名或核心术语**（如 `pelican-bicycle`、`bicycle IK`），不要用整句需求；GitHub 按名字/描述匹配，整句会漏掉 high-star 的现成项目，npm 搜索还会退化成无关词。脚本 v2 会对整句自动规范化（去噪词、超过 10 个词才截断、加 `in:name,description`），仍建议源头就写术语。
 - 零依赖：只用 Python 标准库；token 从环境变量 `GITHUB_TOKEN` 读取（可选，匿名额度按出口 IP 波动）。
 - 单次调用拿满一页：GitHub `per_page=100`、npm `size=100`（v1 是 8），同一配额下候选数 12.5×；npm 结果按 `score + 2·log10(1+月下载) + 0.5·log10(1+dependents)` 重排（`score < 80` 的弱匹配不享流行度加成，沉到后面），GitHub 按 star 且 archived 降权；跨源/跨查询自动去重。
+- 宽词自举（L0）：原词（AND 语义）结果偏薄时——总数 < 20，或前 5 名里名字含主词的最高 star < 100——自动再用**主词**做一次 `in:name` 检索（如 `workbuddy in:name`），同配额多 1 次调用。实测 `workbuddy account pool` 漏掉的 `ithtelab/workbuddy-manager`(3845★) 由此找回。输出里 `broad_query` 记录是否触发。
+- 输出 `by_source`（github / npm 各自分区排序，npm 的 Top 不再被 GitHub 压下去）和 `name_matches`（名字含主词的全部候选，不截断）。
 - 本地缓存默认 24 小时：请求成功（含 0 命中）才写缓存，请求失败/限流只记 warning、不写缓存，避免把限流冻住或反复撞 API。npm 的 license 取自搜索响应，仅缺失时才补详情；详情调用失败不写缓存，不会把 `unknown` 冻 24 小时。
 - 输出固定 JSON（含 `status`: `ok` / `partial` / `failed`；全源失败时返回非零退出码），**只收候选，不做选型判断**；Markdown 表格与结论由 agent 基于模板撰写。
 - npm 的 `stars` 恒为 `null`（搜索接口无此字段）；`license` 主要取自搜索响应本身（实测仅 ~3% 缺失），缺失时才补包详情，取不到记 `unknown`。输出里带 `downloads_monthly` / `dependents` / `score` / `repository`（repository 可与 GitHub 候选交叉去重）。拿到具体 Python 包名后用 `https://pypi.org/pypi/<pkg>/json` 补详情；该接口不是关键词搜索入口。
