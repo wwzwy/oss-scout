@@ -36,7 +36,10 @@ python3 skills/oss-scout/scripts/scout.py --type engineering --query "SVG animat
 
 - `--type`：任务类型，v1 脚本实现 `engineering`；`paper` / `design` 见 `SKILL.md` 路由表手工查。
 - 零依赖：只用 Python 标准库；可选环境变量 `GITHUB_TOKEN` 提高 GitHub API 额度。
-- 缓存 24 小时（仅缓存成功结果，含 0 命中）；失败源只记 warning 不中断。
+- 单次调用拿满一页：GitHub `per_page=100`、npm `size=100`（v2，原 8），同配额候选数 12.5×。
+- 响应里已有的信号本地重排：npm 按 score + log 月下载 + dependents，GitHub 按 star（archived 降权）；跨源/跨查询去重。
+- 查询词自动规范化（去噪词、加 `in:name,description`）；`--raw-query` 可跳过。
+- 缓存 24 小时（仅缓存成功结果，含 0 命中）；失败源只记 warning 不中断；npm license 取自搜索响应，缺失才补详情。
 - 输出固定 JSON（含 `status`: `ok` / `partial` / `failed`；全源失败返回非零）。
 - 只收集候选，不做选型判断；按 `templates/PROJECT-RESEARCH.md` 落盘「用现成 / 二次开发 / 自建」及否决理由。
 
