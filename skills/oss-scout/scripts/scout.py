@@ -241,15 +241,21 @@ def _npm_rank_key(it):
     - score-only puts clipboardy (36M downloads/mo, the de-facto clipboard
       package) at position 8 because it is a generic "clipboard" match.
 
-    So: keep npm's relevance score as the main term, add a log-scaled download
-    bonus (log10(1+d) ~ 0..9) and a small dependents bonus. A package with
-    deep relevance still wins; a genuinely popular relevant package gets
-    boosted over weak matches.
+    So: relevance score is the gate. Below a floor, a package is dropped from
+    the ranked head regardless of downloads (otherwise use-sync-external-store
+    with 696M downloads and a weak 72.7 score sneaks in). Above the floor,
+    add a log-scaled download bonus (log10(1+d) ~ 0..9) and a small
+    dependents bonus.
     """
     import math
     dl = it.get("downloads_monthly") or 0
     deps = int(it.get("dependents") or 0)
     return (it.get("score") or 0) + 8.0 * math.log10(1 + dl) + 1.5 * math.log10(1 + deps)
+
+
+def _npm_relevance_ok(it, floor=80.0):
+    """Relevance gate: weak matches do not get a popularity bonus."""
+    return (it.get("score") or 0) >= floor
 
 
 def _gh_rank_key(it):
@@ -259,30 +265,59 @@ def _gh_rank_key(it):
 def sort_candidates(items):
     """Sort each source by the signals it actually has; no extra calls.
 
-    npm: relevance (score) -> downloads -> dependents.
+    npm: relevance-gated blend of score + log downloads + dependents.
     GitHub: stars, with archived demoted.
     """
     gh = [i for i in items if i.get("source") == "github"]
     npm = [i for i in items if i.get("source") == "npm"]
     others = [i for i in items if i.get("source") not in ("github", "npm")]
     gh.sort(key=_gh_rank_key, reverse=True)
-    npm.sort(key=_npm_rank_key, reverse=True)
+    # Relevant npm matches first (score-gated, popularity-blended); weak
+    # matches are kept (no candidate dropped) but below the gate.
+    rel = [i for i in npm if _npm_relevance_ok(i)]
+    weak = [i for i in npm if not _npm_relevance_ok(i)]
+    rel.sort(key=_npm_rank_key, reverse=True)
+    weak.sort(key=_npm_rank_key, reverse=True)
+    npm = rel + weak
     others.sort(key=lambda i: i.get("stars") or 0, reverse=True)
     return gh + npm + others
+
+
+def _repo_key(url):
+    """Normalize a repo URL to 'host/owner/name' so GitHub and npm collide.
+
+    Handles https://github.com/a/b, git+https://github.com/a/b.git,
+    git@github.com:a/b.git, and trailing slashes.
+    """
+    u = (url or "").strip().lower()
+    if not u:
+        return ""
+    u = u.replace("git+", "")
+    if u.startswith("git@"):
+        u = "https://" + u[4:].replace(":", "/", 1)
+    u = u.rstrip("/")
+    if u.endswith(".git"):
+        u = u[:-4]
+    u = re.sub(r"^https?://", "", u)
+    u = re.sub(r"^www\.", "", u)
+    return u
 
 
 def dedupe(items):
     """De-duplicate across queries and sources.
 
     npm packages often point at a GitHub repo; use the repository link to
-    collapse the same project seen from two sources.
+    collapse the same project seen from two sources. Keys are normalized
+    (host/owner/name, no .git, no scheme) so both sources collide.
     """
     seen = set()
     out = []
     for it in items:
         name = (it.get("name") or "").strip().lower()
-        url = (it.get("url") or "").strip().lower()
-        repo = (it.get("repository") or "").strip().lower()
+        url = _repo_key(it.get("url"))
+        repo = _repo_key(it.get("repository"))
+        # GitHub items have url = html_url (github.com/owner/repo);
+        # npm items have repository = git+https://github.com/owner/repo.git.
         key = repo or url or name
         if not key or key in seen:
             continue
