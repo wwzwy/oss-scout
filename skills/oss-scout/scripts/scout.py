@@ -16,6 +16,7 @@ Design notes (v2):
   for 24h.
 """
 import argparse
+import http.client
 import json
 import os
 import re
@@ -55,8 +56,13 @@ def fetch_json(url, headers=None):
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, headers=hdrs)
-    with urllib.request.urlopen(req, timeout=12) as resp:
-        return json.load(resp)
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            return json.load(resp)
+    except http.client.HTTPException as e:
+        # IncompleteRead / BadStatusLine are not OSError; normalize so callers
+        # (and the "never cache a failure" rule) see one exception family.
+        raise OSError(f"{type(e).__name__}: {e}") from e
 
 
 def cache_path(kind, query):
@@ -114,10 +120,13 @@ def normalize_query(raw):
         keep = tokens or [raw]
         notes.append("all tokens were noise words; kept the raw tokens")
 
-    # If the query is long (>= 5 terms), keep the most informative ones.
-    if len(keep) > 5:
-        keep = keep[:5]
-        notes.append("query shortened to the first 5 informative terms")
+    # Long queries: keep every retained token. GitHub already ANDs terms, so
+    # dropping the tail can remove the only distinguishing keyword (e.g.
+    # "repos" / "TikTok" in "github short video feed swipe repos TikTok").
+    # Only shorten when the query is absurdly long (>10 terms).
+    if len(keep) > 10:
+        keep = keep[:10]
+        notes.append("query shortened to the first 10 terms")
 
     terms = " ".join(keep)
     # Field qualifier: measured same result set as a bare query, but removes
@@ -150,7 +159,7 @@ def github_search(query, warnings, per_page=GITHUB_PER_PAGE):
         headers["Authorization"] = "Bearer " + token
     try:
         data = fetch_json(url, headers)
-    except (urllib.error.HTTPError, urllib.error.URLError, ValueError, TimeoutError) as e:
+    except (OSError, ValueError) as e:
         warnings.append(f"github: {type(e).__name__}: {e}")
         return [], False
     items = []
@@ -184,7 +193,7 @@ def npm_license(pkg_name, warnings):
         if isinstance(lic, dict):
             lic = lic.get("type")
         return lic or "unknown"
-    except (urllib.error.HTTPError, urllib.error.URLError, ValueError, TimeoutError):
+    except (OSError, ValueError):
         return "unknown"
 
 
@@ -193,7 +202,7 @@ def npm_search(query, warnings, size=NPM_SIZE):
     url = "https://registry.npmjs.org/-/v1/search?" + urllib.parse.urlencode({"text": query, "size": size})
     try:
         data = fetch_json(url)
-    except (urllib.error.HTTPError, urllib.error.URLError, ValueError, TimeoutError) as e:
+    except (OSError, ValueError) as e:
         warnings.append(f"npm: {type(e).__name__}: {e}")
         return [], False
     items = []
@@ -244,13 +253,14 @@ def _npm_rank_key(it):
     So: relevance score is the gate. Below a floor, a package is dropped from
     the ranked head regardless of downloads (otherwise use-sync-external-store
     with 696M downloads and a weak 72.7 score sneaks in). Above the floor,
-    add a log-scaled download bonus (log10(1+d) ~ 0..9) and a small
-    dependents bonus.
+    add a log-scaled download bonus and a small dependents bonus. The weight
+    is deliberately small (2.0): at 8.0 a generic "pool" package with 459M
+    downloads (pg-pool) outranked the actually-relevant workbuddy package.
     """
     import math
     dl = it.get("downloads_monthly") or 0
     deps = int(it.get("dependents") or 0)
-    return (it.get("score") or 0) + 8.0 * math.log10(1 + dl) + 1.5 * math.log10(1 + deps)
+    return (it.get("score") or 0) + 2.0 * math.log10(1 + dl) + 0.5 * math.log10(1 + deps)
 
 
 def _npm_relevance_ok(it, floor=80.0):
@@ -293,6 +303,7 @@ def _repo_key(url):
     if not u:
         return ""
     u = u.replace("git+", "")
+    u = re.sub(r"^ssh://git@", "https://", u)
     if u.startswith("git@"):
         u = "https://" + u[4:].replace(":", "/", 1)
     u = u.rstrip("/")
