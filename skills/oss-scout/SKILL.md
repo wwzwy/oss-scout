@@ -38,9 +38,9 @@ python3 scripts/scout.py --type engineering --query "SVG animation easing"
 ```
 
 - `--type` 可重复，第一个为主类型；v1 脚本只实现 `engineering`，传入副类型时会在 `warnings` 里明确提示未实现，`paper` / `design` 请按上表手工查对应渠道。
-- 查询词用**项目名或核心术语**（如 `pelican-bicycle`、`bicycle IK`），不要用整句需求；GitHub 按名字/描述匹配，整句会漏掉 high-star 的现成项目，npm 搜索还会退化成无关词。脚本 v2 会对整句自动规范化（去噪词、截断到 5 个有效词、加 `in:name,description`），仍建议源头就写术语。
+- 查询词用**项目名或核心术语**（如 `pelican-bicycle`、`bicycle IK`），不要用整句需求；GitHub 按名字/描述匹配，整句会漏掉 high-star 的现成项目，npm 搜索还会退化成无关词。脚本 v2 会对整句自动规范化（去噪词、超过 10 个词才截断、加 `in:name,description`），仍建议源头就写术语。
 - 零依赖：只用 Python 标准库；token 从环境变量 `GITHUB_TOKEN` 读取（可选，匿名额度按出口 IP 波动）。
-- 单次调用拿满一页：GitHub `per_page=100`、npm `size=100`（v1 是 8），同一配额下候选数 12.5×；npm 结果按 `downloads → dependents → score` 本地重排，GitHub 按 star 且 archived 降权；跨源/跨查询自动去重。
+- 单次调用拿满一页：GitHub `per_page=100`、npm `size=100`（v1 是 8），同一配额下候选数 12.5×；npm 结果按 `score + 2·log10(1+月下载) + 0.5·log10(1+dependents)` 重排（`score < 80` 的弱匹配不享流行度加成，沉到后面），GitHub 按 star 且 archived 降权；跨源/跨查询自动去重。
 - 本地缓存默认 24 小时：请求成功（含 0 命中）才写缓存，请求失败/限流只记 warning、不写缓存，避免把限流冻住或反复撞 API。npm 的 license 取自搜索响应，仅缺失时才补详情；详情调用失败不写缓存，不会把 `unknown` 冻 24 小时。
 - 输出固定 JSON（含 `status`: `ok` / `partial` / `failed`；全源失败时返回非零退出码），**只收候选，不做选型判断**；Markdown 表格与结论由 agent 基于模板撰写。
 - npm 的 `stars` 恒为 `null`（搜索接口无此字段）；`license` 主要取自搜索响应本身（实测仅 ~3% 缺失），缺失时才补包详情，取不到记 `unknown`。输出里带 `downloads_monthly` / `dependents` / `score` / `repository`（repository 可与 GitHub 候选交叉去重）。拿到具体 Python 包名后用 `https://pypi.org/pypi/<pkg>/json` 补详情；该接口不是关键词搜索入口。
