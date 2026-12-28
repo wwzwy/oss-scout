@@ -5,9 +5,11 @@ Only collects candidates into fixed JSON; selection is left to the agent/human.
 Sources: GitHub Search API + npm registry search. PyPI JSON API is detail-only.
 
 Design notes (v2):
-- One call, full page: GitHub per_page=100, npm size=100 (was 8). Same quota.
-- Use signals already present in the response (npm downloads/dependents/score,
-  GitHub stars/pushed_at/license/archived) for local ranking; no extra calls.
+- Two shapes: DISCOVER (keyword search for new candidates) and VERIFY
+  (--repos owner/name for known candidates). Real-world usage is mostly
+  verify; the verify shape runs on the core rate-limit pool.
+- One call, full page: GitHub per_page=100, npm size=100 (per_page was 8
+  before v2). Same quota; 12.5x the candidates.
 - npm license comes from the search payload; only call package detail when it
   is missing (measured 3.1% missing, so ~8 calls/query are saved).
 - Query is normalized (field qualifiers for GitHub, noise words trimmed).
@@ -31,7 +33,7 @@ CACHE_TTL = 24 * 60 * 60
 CACHE_DIR = Path(os.environ.get("OSS_SCOUT_CACHE", Path.home() / ".cache" / "oss-scout"))
 UA = "oss-scout/0.2 (+https://github.com; zero-dependency research helper)"
 
-# One call, full page. Same quota as v1 (per_page=8); 12.5x the candidates.
+# One call, full page. Same quota as before v2 (per_page=8); 12.5x the candidates.
 GITHUB_PER_PAGE = 100
 NPM_SIZE = 100
 
@@ -187,7 +189,11 @@ def looks_thin(items, terms, top=5, name_star_floor=100):
 # --------------------------------------------------------------------------
 
 def github_search(query, warnings, per_page=GITHUB_PER_PAGE):
-    """Return (items, ok). ok=False means request failed; do not cache failures."""
+    """Return (items, ok, total_count). ok=False means request failed; do not cache failures.
+
+    total_count comes free from the same response; future gates (thin branch,
+    rare-word in:readme) need it. It is not persisted in the cache (items are).
+    """
     q = strip_banned_qualifiers(query)
     url = "https://api.github.com/search/repositories?" + urllib.parse.urlencode(
         {"q": q, "sort": "stars", "per_page": per_page}
@@ -200,7 +206,8 @@ def github_search(query, warnings, per_page=GITHUB_PER_PAGE):
         data = fetch_json(url, headers)
     except (OSError, ValueError) as e:
         warnings.append(f"github: {type(e).__name__}: {e}")
-        return [], False
+        return [], False, None
+    total = data.get("total_count")
     items = []
     for r in data.get("items", []):
         lic = r.get("license") or {}
@@ -216,7 +223,74 @@ def github_search(query, warnings, per_page=GITHUB_PER_PAGE):
             "archived": bool(r.get("archived", False)),
             "retrieved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         })
-    return items, True
+    return items, True, total
+
+
+def repos_hint_search(name, warnings):
+    """404 correction: search the repo NAME as a hint, never a replacement.
+
+    A wrong owner (zotero-mozilla/zotero) 404s on /repos/, while the name
+    search usually finds what the user meant (zotero/zotero). Common names
+    return unrelated repos, so hints are returned separately and must be
+    verified by the agent before use.
+    """
+    terms, gh_q, notes = normalize_query(name)
+    warnings.extend(f"hint: {n}" for n in notes)
+    found, ok, _total = github_search(gh_q, warnings)
+    return found if ok else []
+
+
+def verify_repo(owner, name, warnings):
+    """Verify one known repo via /repos/{owner}/{name} (core rate-limit pool).
+
+    The single "exact verification" path shared by --repos and (later)
+    user:<owner> listing. Returns (item, ok, hint_items):
+    - item: verified metadata (stars / pushed_at / license / archived plus
+      readme_url), or None on failure;
+    - ok: whether the direct lookup succeeded;
+    - hint_items: name-search hints after a 404 — hints ONLY, never merged
+      into the direct result.
+    """
+    url = f"https://api.github.com/repos/{owner}/{name}"
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    # Independent cache namespace: repos: keys can never collide with the
+    # search caches (github:/npm: keys built from query strings).
+    cp = cache_path("repos", f"{owner}/{name}")
+    cached = read_cache(cp)
+    if cached is not None:
+        return cached[0], True, []
+    try:
+        data = fetch_json(url, headers)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            warnings.append(
+                f"repos: {owner}/{name} not found (404) — wrong owner/name or private? "
+                "name-search hints follow; verify before use")
+            return None, False, repos_hint_search(name, warnings)
+        warnings.append(f"repos: {owner}/{name}: HTTP {e.code}")
+        return None, False, []
+    except (OSError, ValueError) as e:
+        warnings.append(f"repos: {owner}/{name}: {type(e).__name__}: {e}")
+        return None, False, []
+    lic = data.get("license") or {}
+    item = {
+        "source": "github",
+        "name": data.get("full_name"),
+        "url": data.get("html_url"),
+        "stars": data.get("stargazers_count"),
+        "pushed_at": data.get("pushed_at"),
+        "license": lic.get("spdx_id") or "unknown",
+        "language": data.get("language") or "unknown",
+        "summary": (data.get("description") or "").strip(),
+        "archived": bool(data.get("archived", False)),
+        "readme_url": f"https://raw.githubusercontent.com/{owner}/{name}/HEAD/README.md",
+        "retrieved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    write_cache(cp, [item])  # success is cached; failures (404/5xx/network) never are
+    return item, True, []
 
 
 # --------------------------------------------------------------------------
@@ -237,13 +311,13 @@ def npm_license(pkg_name, warnings):
 
 
 def npm_search(query, warnings, size=NPM_SIZE):
-    """Return (items, ok). ok=False means request failed; do not cache failures."""
+    """Return (items, ok, None). ok=False means request failed; do not cache failures."""
     url = "https://registry.npmjs.org/-/v1/search?" + urllib.parse.urlencode({"text": query, "size": size})
     try:
         data = fetch_json(url)
     except (OSError, ValueError) as e:
         warnings.append(f"npm: {type(e).__name__}: {e}")
-        return [], False
+        return [], False, None
     items = []
     for obj in data.get("objects", []):
         pkg = obj.get("package") or {}
@@ -273,7 +347,7 @@ def npm_search(query, warnings, size=NPM_SIZE):
             "repository": links.get("repository"),
             "retrieved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         })
-    return items, True
+    return items, True, None
 
 
 # --------------------------------------------------------------------------
@@ -380,23 +454,80 @@ def dedupe(items):
 # Main
 # --------------------------------------------------------------------------
 
+def run_repos_mode(args):
+    """--repos: verify known candidates (the high-frequency 'verify' shape).
+
+    Real-world flow: the agent already knows candidates and needs activity /
+    license verification. This mode covers it on the core rate-limit pool
+    (60/h, independent of the search pool's 10/min), so it keeps working
+    while search is throttled. 404 corrections are reported as hints only
+    and never replace direct lookups.
+    """
+    warnings = []
+    items = []
+    hint_items = []
+    ok_count = 0
+    valid = 0
+    for spec in args.repos:
+        spec = (spec or "").strip()
+        owner, sep, name = spec.partition("/")
+        if not sep or not owner or not name:
+            warnings.append(f"repos: '{spec}' is not owner/name; skipped")
+            continue
+        valid += 1
+        item, ok, hint = verify_repo(owner, name, warnings)
+        if ok:
+            ok_count += 1
+            items.append(item)
+        hint_items.extend(hint)
+    items = sort_candidates(dedupe(items))
+    hint_items = sort_candidates(dedupe(hint_items))
+    if ok_count == 0:
+        status = "failed"
+    elif ok_count == valid:
+        status = "ok"
+    else:
+        status = "partial"
+    result = {
+        "status": status,
+        "mode": "repos",
+        "repos_requested": args.repos,
+        "candidates": items,
+        "hint_candidates": hint_items,
+        "warnings": warnings,
+        "note": "Verified repo metadata (stars / pushed_at / license / archived). Candidates only; decide in PROJECT-RESEARCH.md.",
+    }
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if ok_count else 1
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Collect open-source candidates (engineering type only in v1).")
-    ap.add_argument("--type", action="append", required=True, help="Task type; v1 script implements 'engineering' only.")
-    ap.add_argument("--query", required=True, help="Research keywords.")
+    ap = argparse.ArgumentParser(
+        description="Collect open-source candidates (engineering) or verify known repos (--repos).")
+    ap.add_argument("--type", action="append",
+                    help="Task type; the script implements 'engineering'. Required with --query.")
+    ap.add_argument("--query", help="Research keywords. Required with --type.")
+    ap.add_argument("--repos", nargs="+", metavar="OWNER/NAME",
+                    help="Verify known repos via /repos/{owner}/{name} (core rate-limit pool, independent of search).")
     ap.add_argument("--per-page", type=int, default=GITHUB_PER_PAGE, help="GitHub results per call (default 100, max 100).")
     ap.add_argument("--npm-size", type=int, default=NPM_SIZE, help="npm results per call (default 100, max 250).")
     ap.add_argument("--raw-query", action="store_true", help="Skip query normalization (not recommended).")
     args = ap.parse_args()
 
+    if args.repos:
+        return run_repos_mode(args)
+
+    if not args.type or not args.query:
+        print("--type and --query are required (or use --repos to verify known repos)", file=sys.stderr)
+        return 2
     if args.type[0] != "engineering":
-        print(f"unsupported primary type for v1 script: {args.type[0]} (see SKILL.md routing table)", file=sys.stderr)
+        print(f"unsupported primary type: {args.type[0]} (see SKILL.md routing table)", file=sys.stderr)
         return 2
 
     warnings = []
     for extra in args.type[1:]:
         if extra != "engineering":
-            warnings.append(f"secondary type '{extra}' not implemented in v1 script; query manually per SKILL.md routing table")
+            warnings.append(f"secondary type '{extra}' is not implemented; query manually per SKILL.md routing table")
 
     if args.raw_query:
         terms = args.query
@@ -411,7 +542,7 @@ def main():
     source_count = 0
 
     def run_source(kind, fn, q, count=True, **kw):
-        """Read cache or call the source; returns (items, ok).
+        """Read cache or call the source; returns (items, ok, extra).
 
         count=False for the optional broad-word bootstrap: a failed supplement
         must not downgrade the primary status from ok to partial.
@@ -424,15 +555,15 @@ def main():
         if cached is not None:
             if count:
                 ok_count += 1
-            return cached, True
-        found, ok = fn(q, warnings, **kw)
+            return cached, True, None
+        found, ok, extra = fn(q, warnings, **kw)
         if ok:
             if count:
                 ok_count += 1
             write_cache(cp, found)  # includes successful empty results; never caches failures
-        return found, ok
+        return found, ok, extra
 
-    gh_items, gh_ok = run_source("github", github_search, gh_q, per_page=args.per_page)
+    gh_items, gh_ok, gh_total = run_source("github", github_search, gh_q, per_page=args.per_page)
     items.extend(gh_items)
 
     # L0 broad-word bootstrap: if the full AND query came back thin, re-run with
@@ -443,10 +574,10 @@ def main():
     if not args.raw_query and gh_ok and looks_thin(gh_items, terms):
         broad_q = broad_name_query(terms)
         if broad_q and broad_q != gh_q:
-            broad_items, _ = run_source("github", github_search, broad_q, count=False, per_page=args.per_page)
+            broad_items, _, _ = run_source("github", github_search, broad_q, count=False, per_page=args.per_page)
             items.extend(broad_items)
 
-    npm_items, _ = run_source("npm", npm_search, terms, size=args.npm_size)
+    npm_items, _, _ = run_source("npm", npm_search, terms, size=args.npm_size)
     items.extend(npm_items)
 
     items = sort_candidates(dedupe(items))
@@ -470,6 +601,7 @@ def main():
         "query": args.query,
         "query_terms": terms,
         "github_query": gh_q,
+        "github_total_count": gh_total,
         "broad_query": broad_q,
         "candidates": items,
         "by_source": by_source,
