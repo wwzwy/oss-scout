@@ -31,7 +31,7 @@ from pathlib import Path
 
 CACHE_TTL = 24 * 60 * 60
 CACHE_DIR = Path(os.environ.get("OSS_SCOUT_CACHE", Path.home() / ".cache" / "oss-scout"))
-UA = "oss-scout/0.2 (+https://github.com; zero-dependency research helper)"
+UA = "oss-scout/3.0 (+https://github.com; zero-dependency research helper)"
 
 # One call, full page. Same quota as before v2 (per_page=8); 12.5x the candidates.
 GITHUB_PER_PAGE = 100

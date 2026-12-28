@@ -1,5 +1,7 @@
 # oss-scout
 
+> 当前版本：**v3.0**（`fb59972`）— 新增 `--repos` 核实模式、L0 宽词自举、入口纪律与 INTERNALS 单一出处。旧版标签见下方「版本」。
+
 立项前开源调研 Skill：开始新项目、新功能或技术选型前，先按任务类型查有没有可复用的成熟开源成果，避免直接手搓。
 
 `oss` = Open Source Software（开源软件），`scout` = 侦察。
@@ -59,6 +61,14 @@ oss-scout/
     ├── templates/PROJECT-RESEARCH.md
     └── tests/test_scout.py      # python3 -m unittest discover -s tests
 ```
+
+## 版本
+
+| 版本 | Commit | 主要内容 |
+| --- | --- | --- |
+| **v3.0** | `fb59972` | `--repos` 核实模式（core 池、四字段、404 仅提示）、L0 宽词自举、`total_count`、入口纪律（落盘需点头/咨询跳过）、`INTERNALS.md` 单一出处 |
+| v2 | `1621af5` | `per_page`/`size`=100、响应信号本地重排、license 缺失才补详情、查询规范化、跨源去重、`by_source`/`name_matches` |
+| v1 | `532ea30` | GitHub + npm 候选收集、24h 缓存、限流降级 |
 
 ## 边界
 
